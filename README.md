@@ -1,349 +1,170 @@
-# SRv6 PCC for End.Replicate
+# OpenPCC (simple-pce)
 
-RFC 9524 SRv6 Replication対応のPCEP Path Computation Client (PCC)実装
+OpenPCC is a lightweight **stateful Path Computation Client (PCC)** written in C
+that speaks PCEP (RFC 5440 / RFC 8231 / RFC 8281) to a Path Computation Element
+(PCE). It accepts **PCE-initiated SRv6 LSPs** and programs each SRv6 SID into
+the Linux kernel as a **local SID** (`seg6local`), mapping the signalled SRv6
+endpoint behavior (End / End.X / uN / uA) to the matching kernel action.
 
-## 概要
+This `simple-pce` branch is designed to interoperate with
+[Pola PCE](https://github.com/nttcom/pola), an SRv6/SR-MPLS PCE implementation:
+Pola pushes a path with `PCInitiate` (and later `PCUpdate`), OpenPCC applies it
+to the kernel and reports the LSP state back with `PCRpt`.
 
-このPCCは、SRv6のEnd.Replicate機能を使用したマルチキャスト配信のために、
-PCE (Path Computation Element)と連携してパス計算とレプリケーション制御を行います。
+## Features
 
-## 機能
+- PCEP session establishment (OPEN / KEEPALIVE, RFC 5440)
+- IPv4 and IPv6 transport with automatic address-family detection
+- Stateful PCE capability advertisement with LSP-INSTANTIATION
+  (RFC 8231 U-flag + RFC 8281 I-flag)
+- `PCInitiate` and `PCUpdate` handling with per-LSP (PLSP-ID) state tracking
+- `PCRpt` reporting so the PCE can track, update and delete each LSP
+- SRv6-ERO parsing (RFC 9603 SRv6-ERO subobjects: behavior, SID, NAI)
+- Local SID installation via RTNETLINK `seg6local`:
 
-- PCEP基本プロトコル実装 (RFC 5440準拠)
-- マルチキャストJoin/Leave拡張メッセージ
-- SRv6 End.Replicateカーネルモジュールとの連携
-- 動的なレプリケーションパス更新
+  | SRv6 behavior | Kernel action | Extra |
+  | ------------- | ------------- | ----- |
+  | `End`   (0x0001) | `End`   | — |
+  | `End.X` (0x0005) | `End.X` | next-hop from NAI |
+  | `uN`    (0x0030) | `End`   | `flavors next-csid` |
+  | `uA`    (0x0039) | `End.X` | next-hop + `flavors next-csid` |
 
-## 前提条件
+## Architecture
 
-- Linux kernel with SRv6 support
-- RFC9524カーネルモジュール (`srv6-rfc9524-repl.ko`) がロード済み
-- PCEサーバーが稼働中
+```
+        +-----------+
+        |    PCE    |   e.g. Pola PCE
+        +-----------+
+              |  PCEP (TCP 4189)
+              |   - OPEN / KEEPALIVE
+              |   - PCInitiate / PCUpdate  (PCE -> PCC, carry SRv6 ERO)
+              |   - PCRpt                  (PCC -> PCE, LSP state)
+              v
+        +-----------+
+        |  OpenPCC  |
+        +-----------+
+              |  RTNETLINK (AF_NETLINK)
+              |   - RTM_NEWROUTE, encap seg6local (per-SID behavior)
+              v
+        +-----------+
+        |   Linux   |   local SIDs in the main table
+        |  routing  |
+        +-----------+
+```
 
-## ビルド
+## Requirements
+
+- Linux kernel with SRv6 local processing support
+  (`CONFIG_IPV6_SEG6_LWTUNNEL`; `next-csid` flavor needs a recent kernel)
+- A running PCE that initiates SRv6 LSPs (e.g. Pola PCE)
+- Root privileges (RTNETLINK route installation)
+
+## Build
 
 ```bash
-cd /home/tanabe/work/mp-srv6/mp-srv6/srv6-pcc
 make
 ```
 
-## 実行
+The binary is produced at `build/srv6-pcc`.
 
-このPCCは**IPv4とIPv6の両方に対応**しています。アドレスファミリは自動検出されます。
+## Usage
 
-```bash
-# IPv6でPCEに接続
-sudo ./build/srv6-pcc -p fc00::1 -l fc00::2
-
-# IPv4でPCEに接続
-sudo ./build/srv6-pcc -p 192.168.1.1 -l 192.168.1.2
-
-# ポート指定
-sudo ./build/srv6-pcc -p fc00::1 -l fc00::2 -P 4189
-
-# オプション:
-#   -p : PCEアドレス (IPv4またはIPv6、必須、自動検出)
-#   -l : ローカルアドレス (PCEと同じアドレスファミリ、必須)
-#   -P : PCEポート (デフォルト: 4189)
-#   -k : Keepaliveタイマー (秒, デフォルト: 30)
-#   -d : Deadタイマー (秒, デフォルト: 120)
-#   -h : ヘルプ表示
-```
-
-### アドレスファミリの自動検出
-
-PCCは指定されたPCEアドレスからIPv4/IPv6を自動判定します:
-- IPv6形式 (例: `fc00::1`, `2001:db8::1`) → IPv6モードで動作
-- IPv4形式 (例: `192.168.1.1`, `10.0.0.1`) → IPv4モードで動作
-
-ローカルアドレスはPCEアドレスと同じアドレスファミリである必要があります。
-
-## カーネルモジュール連携
-
-このPCCは、RFC9524カーネルモジュールのsysfsインターフェースを使用して、
-レプリケーション設定を動的に更新します。
-
-### カーネルモジュール確認
+The client supports **both IPv4 and IPv6**; the address family is detected
+automatically from the PCE address.
 
 ```bash
-# モジュールがロードされているか確認
-lsmod | grep srv6_rfc9524
+# Connect to the PCE over IPv6, install local SIDs on eth0
+sudo ./build/srv6-pcc -p fc00::1 -l fc00::2 -i eth0
 
-# sysfsインターフェース確認
-ls -la /sys/kernel/srv6_rfc9524/
+# Connect to the PCE over IPv4
+sudo ./build/srv6-pcc -p 192.168.1.1 -l 192.168.1.2 -i eth0
+
+# Custom uSID locator layout (block 32 bits, node function 16 bits)
+sudo ./build/srv6-pcc -p fc00::1 -l fc00::2 -i eth0 -b 32 -n 16
 ```
 
-### 設定例
+### Options
 
-PCEからMCAST_UPDATEを受信すると、以下のような操作が自動実行されます:
+| Option | Description | Default |
+| ------ | ----------- | ------- |
+| `-p <addr>`      | PCE address (IPv4 or IPv6, auto-detected, required) | — |
+| `-l <addr>`      | Local address (same family as the PCE, required) | — |
+| `-P <port>`      | PCE port | `4189` |
+| `-i <interface>` | Output interface for installed local SIDs | — |
+| `-b <bits>`      | uSID locator-block length in bits | `32` |
+| `-n <bits>`      | uSID node-function length in bits | `16` |
+| `-k <sec>`       | Keepalive timer | `30` |
+| `-d <sec>`       | Dead timer | `120` |
+| `-s`             | Force stateful PCE capability | auto-detect |
+| `-S`             | Disable stateful PCE capability | auto-detect |
+| `-h`             | Show help | — |
+
+The local address must belong to the same address family as the PCE address.
+
+## Message Flow
+
+```
+PCC -> PCE : OPEN (stateful U+I capability, SRv6 capability)
+PCE -> PCC : OPEN
+PCC <-> PCE: KEEPALIVE  (session UP)
+
+PCE -> PCC : PCInitiate  (SRP + LSP + ENDPOINTS + ERO with SRv6 SIDs)
+PCC        : install local SIDs via RTNETLINK seg6local
+PCC -> PCE : PCRpt       (assigns PLSP-ID, reports LSP UP)
+
+PCE -> PCC : PCUpdate    (SRP + LSP(PLSP-ID) + new ERO)
+PCC        : withdraw old SIDs, install new SIDs
+PCC -> PCE : PCRpt
+```
+
+## Verifying installed SIDs
 
 ```bash
-# 宛先追加 (PCCが自動実行)
-echo "fc00::10 fc00::a,fc00::b,fc00::c" > /sys/kernel/srv6_rfc9524/add_destination
+# Show the local SIDs programmed by OpenPCC
+ip -6 route show encap seg6local
 
-# レプリケーションパラメータ設定
-echo "fc00::10 100 0x1" > /sys/kernel/srv6_rfc9524/set_rep_param
+# Session logs are written to standard output
+sudo ./build/srv6-pcc -p fc00::1 -l fc00::2 -i eth0
 ```
 
-## アーキテクチャ
+Example of what the kernel shows after a `PCInitiate` with End / End.X / uN SIDs:
 
 ```
-[PCE Server]
-     |
-     | PCEP (TCP 4189)
-     | - MCAST_JOIN/LEAVE
-     | - MCAST_UPDATE
-     |
-[srv6-pcc]
-     |
-     | sysfs interface
-     | (/sys/kernel/srv6_rfc9524/*)
-     |
-[srv6-rfc9524-repl.ko]
-     |
-     | Netfilter hooks
-     |
-[Network Stack] <--- SRv6 End.Replicate処理
+2001:db8:aa::100  encap seg6local action End
+2001:db8:aa::200  encap seg6local action End.X nh6 2001:db8:aa::1
+fcbb:bb00:1::/48  encap seg6local action End flavors next-csid lblen 32 nflen 16
 ```
 
-## PCEPメッセージフロー
+## Troubleshooting
 
-### 1. セッション確立
-
-```
-PCC → PCE: OPEN (session parameters)
-PCE → PCC: OPEN
-PCC → PCE: KEEPALIVE
-PCE → PCC: KEEPALIVE
-(Session UP)
-```
-
-### 2. Join処理
-
-```
-PCC → PCE: MCAST_JOIN (group_id, client_addr, QoS)
-PCE: パス計算・ツリー最適化
-PCE → PCC: MCAST_UPDATE (SRv6 path with SID list)
-PCC: カーネルモジュール設定更新
-```
-
-### 3. Leave処理
-
-```
-PCC → PCE: MCAST_LEAVE (group_id, client_addr)
-PCE: ツリー再計算
-PCE → PCC: MCAST_UPDATE (updated paths)
-PCC: カーネルモジュール設定更新
-```
-
-## デバッグ
-
-### ログ確認
+### Cannot connect to the PCE
 
 ```bash
-# PCCログ (標準出力)
-./build/srv6-pcc -p fc00::1 -l fc00::2
-
-# カーネルモジュールログ
-dmesg | grep rfc9524
-```
-
-### 状態確認
-
-```bash
-# 宛先リスト表示
-cat /sys/kernel/srv6_rfc9524/show_destinations
-
-# 統計情報表示
-cat /sys/kernel/srv6_rfc9524/stats
-```
-
-## トラブルシューティング
-
-### 1. PCEに接続できない
-
-```bash
-# PCEが稼働しているか確認
 ping6 fc00::1
 nc -6 -v fc00::1 4189
-
-# ファイアウォール確認
 ip6tables -L -n
 ```
 
-### 2. カーネルモジュールが見つからない
+### Route is not installed
 
 ```bash
-# モジュールロード
-sudo insmod /path/to/srv6-rfc9524-repl.ko
+# Confirm the kernel supports seg6 lightweight tunnels
+zcat /proc/config.gz | grep SEG6
 
-# モジュール設定確認
-ls -la /sys/kernel/srv6_rfc9524/
+# Inspect the routing table
+ip -6 route show table main
 ```
 
-### 3. 宛先追加に失敗
-
-```bash
-# sysfsパーミッション確認
-ls -la /sys/kernel/srv6_rfc9524/add_destination
-
-# カーネルログ確認
-dmesg | tail -20
-```
-
-## ライセンス
-
-MIT
-
-## 作者
-
-Taisei Tanabe
-
-## 参考文献
+## References
 
 - RFC 5440: Path Computation Element (PCE) Communication Protocol (PCEP)
-- RFC 8231: Path Computation Element Communication Protocol (PCEP) Extensions for Stateful PCE
-- RFC 9524: Segment Routing Replication for Multicast using SR-MPLS and SRv6
+- RFC 8231: PCEP Extensions for Stateful PCE
+- RFC 8281: PCEP Extensions for PCE-initiated LSP Setup
+- RFC 8408: Conveying Path Setup Type in PCEP Messages
+- RFC 8986: SRv6 Network Programming (endpoint behaviors)
+- RFC 9256: Segment Routing Policy Architecture
+- RFC 9603: PCEP Extensions for SRv6
 
-This file will contain the main function and the implementation of the SRv6 PCC functionality.
+## License
 
-```c
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <arpa/inet.h>
-#include "srv6_pcc.h"
-
-// Global variables
-struct srv6_pcc pcc;
-
-// Function to initialize the PCC
-int srv6_pcc_init(void) {
-    memset(&pcc, 0, sizeof(pcc));
-    return 0;
-}
-
-// Function to exit the PCC
-void srv6_pcc_exit(void) {
-    // Cleanup if necessary
-}
-
-// Function to add a destination
-int srv6_pcc_add_destination(const char *dest, const char *sids) {
-    // Parse destination and SIDs
-    if (inet_pton(AF_INET6, dest, &pcc.dest_addr) != 1) {
-        perror("Invalid destination address");
-        return -1;
-    }
-
-    // Parse SIDs
-    char *sid_token = strtok(sids, ",");
-    while (sid_token && pcc.sid_count < MAX_SIDS) {
-        if (inet_pton(AF_INET6, sid_token, &pcc.sids[pcc.sid_count]) != 1) {
-            perror("Invalid SID address");
-            return -1;
-        }
-        pcc.sid_count++;
-        sid_token = strtok(NULL, ",");
-    }
-
-    printf("Added destination: %s with SIDs: ", dest);
-    for (int i = 0; i < pcc.sid_count; i++) {
-        char str[INET6_ADDRSTRLEN];
-        inet_ntop(AF_INET6, &pcc.sids[i], str, sizeof(str));
-        printf("%s ", str);
-    }
-    printf("\n");
-    return 0;
-}
-
-// Function to remove a destination
-int srv6_pcc_remove_destination(const char *dest) {
-    // Implement removal logic
-    printf("Removed destination: %s\n", dest);
-    return 0;
-}
-
-// Function to list destinations
-void srv6_pcc_list_destinations(void) {
-    // Implement listing logic
-    printf("Listing destinations...\n");
-}
-
-// Function to set parameters
-int srv6_pcc_set_params(const char *params) {
-    // Implement parameter setting logic
-    printf("Set parameters: %s\n", params);
-    return 0;
-}
-
-// Main function
-int main(int argc, char *argv[]) {
-    if (srv6_pcc_init() != 0) {
-        fprintf(stderr, "Failed to initialize SRv6 PCC\n");
-        return EXIT_FAILURE;
-    }
-
-    // Example usage
-    if (argc > 2) {
-        if (strcmp(argv[1], "add") == 0) {
-            srv6_pcc_add_destination(argv[2], argv[3]);
-        } else if (strcmp(argv[1], "remove") == 0) {
-            srv6_pcc_remove_destination(argv[2]);
-        } else if (strcmp(argv[1], "list") == 0) {
-            srv6_pcc_list_destinations();
-        } else if (strcmp(argv[1], "set") == 0) {
-            srv6_pcc_set_params(argv[2]);
-        }
-    } else {
-        fprintf(stderr, "Usage: %s <command> <args>\n", argv[0]);
-    }
-
-    srv6_pcc_exit();
-    return EXIT_SUCCESS;
-}
-```
-
-### Build the Project
-
-1. **Create a Makefile**
-
-Create a `Makefile` in the project root directory to compile the project.
-
-```Makefile
-CC = gcc
-CFLAGS = -Iinclude
-SRC = src/main.c
-TARGET = srv6_pcc
-
-all: $(TARGET)
-
-$(TARGET): $(SRC)
-	$(CC) $(CFLAGS) -o $(TARGET) $(SRC)
-
-clean:
-	rm -f $(TARGET)
-```
-
-2. **Build the Project**
-
-Run the following command to build your project:
-
-```bash
-make
-```
-
-### Usage
-
-You can run the compiled binary with commands to add, remove, list destinations, or set parameters:
-
-```bash
-./srv6_pcc add <destination> <sid1,sid2,...>
-./srv6_pcc remove <destination>
-./srv6_pcc list
-./srv6_pcc set <params>
-```
-
-### Conclusion
-
-This is a basic implementation of the SRv6 PCC functionality for `End.Replicate`. You can expand upon this by adding more features, error handling, and integrating it with the existing SRv6 infrastructure as needed.
+MIT. See [LICENSE](LICENSE).

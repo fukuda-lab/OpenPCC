@@ -12,25 +12,23 @@
 #include "../../include/srv6_pcc.h"
 #include "../types/common.h"
 #include "pcep_client.h"
-#include "srv6_capability.h"
 #include "../srv6/path_manager.h"
 
 static struct pcep_session *g_session = NULL;
 static pthread_t recv_thread;
 static pthread_t keepalive_thread;
-/* udp_listener_thread removed in simple-pce */
 
-/* PCEPヘッダー構築 (RFC 5440 Section 6.1) */
+
 static void build_pcep_header(struct pcep_common_header *hdr, 
                              uint8_t msg_type, uint16_t length)
 {
-    /* Version (3 bits) + Flags (5 bits) */
-    hdr->ver_flags = (PCEP_VERSION << 5);  /* Version = 1, Flags = 0 */
+  // Version (3 bits) + Flags (5 bits) 
+    hdr->ver_flags = (PCEP_VERSION << 5);  
     hdr->message_type = msg_type;
-    hdr->message_length = htons(length);  /* Network byte order */
+    hdr->message_length = htons(length);  
 }
 
-/* TCP接続確立 */
+// TCP Session
 static int establish_tcp_connection(struct pcep_session *session)
 {
     int sockfd, ret;
@@ -38,17 +36,17 @@ static int establish_tcp_connection(struct pcep_session *session)
     struct sockaddr *pce_sa, *local_sa;
     socklen_t sa_len;
     
-    /* アドレスファミリに応じてソケット作成 */
+    // Socket create
     sockfd = socket(session->af_family, SOCK_STREAM, 0);
     if (sockfd < 0) {
         perror("socket");
         return -1;
     }
     
-    /* TCP_NODELAYを有効化 */
+    // TCP_NODELAY
     setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &optval, sizeof(optval));
     
-    /* アドレスファミリに応じて構造体とサイズを設定 */
+    // Define Struct
     if (session->af_family == AF_INET) {
         local_sa = (struct sockaddr *)&session->local_addr.local_addr4;
         pce_sa = (struct sockaddr *)&session->pce_addr.pce_addr4;
@@ -59,7 +57,7 @@ static int establish_tcp_connection(struct pcep_session *session)
         sa_len = sizeof(struct sockaddr_in6);
     }
     
-    /* ローカルアドレスをバインド */
+    // Bind address
     ret = bind(sockfd, local_sa, sa_len);
     if (ret < 0) {
         perror("bind");
@@ -67,7 +65,7 @@ static int establish_tcp_connection(struct pcep_session *session)
         return -1;
     }
     
-    /* PCEに接続 */
+    // Connect PCE
     ret = connect(sockfd, pce_sa, sa_len);
     if (ret < 0) {
         perror("connect");
@@ -83,7 +81,7 @@ static int establish_tcp_connection(struct pcep_session *session)
     return 0;
 }
 
-/* PCEP Openメッセージ送信 */
+// PCEP Open Message
 static int send_pcep_open(struct pcep_session *session)
 {
     uint8_t buf[256];
@@ -95,60 +93,41 @@ static int send_pcep_open(struct pcep_session *session)
     memset(buf, 0, sizeof(buf));
     p = buf;
     
-    /* PCEPヘッダー */
+    // PCEP Header
     hdr = (struct pcep_common_header *)p;
     p += sizeof(struct pcep_common_header);
     
-    /* OPENオブジェクト */
     obj_hdr = (struct pcep_object_header *)p;
     obj_hdr->object_class = PCEP_OBJ_OPEN;
-    obj_hdr->ot_flags = (1 << 4);  /* OT=1, Reserved=0, P=0, I=0 */
+    obj_hdr->ot_flags = (1 << 4); 
     
     uint8_t *obj_start = p;
     p += sizeof(struct pcep_object_header);
     
-    /* OPEN body (4 bytes) - RFC 5440 Section 7.3 */
-    *p++ = (PCEP_VERSION << 5);  /* Ver(3bits) | Flags(5bits) */
-    *p++ = session->keepalive_timer;  /* Keepalive (1 byte) */
-    *p++ = session->dead_timer;       /* DeadTimer (1 byte) */
-    *p++ = session->session_id;       /* SID (1 byte) */
-    
-    /* Stateful PCE Capability TLV (RFC 8231) */
-    /* stateful_mode: -1=auto (送信), 0=disabled (送信しない), 1=enabled (送信) */
+    // OPEN body (4 bytes) - RFC 5440 Section 7.3
+    *p++ = (PCEP_VERSION << 5);  // Ver(3bits) | Flags(5bits)
+    *p++ = session->keepalive_timer;  // Keepalive (1 byte)
+    *p++ = session->dead_timer;       // DeadTimer (1 byte)
+    *p++ = session->session_id;       // SID (1 byte)
+
+    // STATEFUL-PCE-CAPABILITY TLV (RFC 8231 / RFC 8281)
     if (session->stateful_mode != 0) {
-        /* TLV Type = 16 (STATEFUL-PCE-CAPABILITY) */
-        *p++ = 0x00;  /* Type high byte */
-        *p++ = 0x10;  /* Type low byte (16) */
-        *p++ = 0x00;  /* Length high byte */
-        *p++ = 0x04;  /* Length low byte (4) */
-        /* Flags (U=1: Update capability) */
+        // TLV Type = 16 (STATEFUL-PCE-CAPABILITY), Length = 4
+        *p++ = 0x00;
+        *p++ = 0x10;
+        *p++ = 0x00;
+        *p++ = 0x04;
+        // Flags: U (0x01, LSP update) | I (0x04, LSP instantiation)
         *p++ = 0x00;
         *p++ = 0x00;
         *p++ = 0x00;
-        *p++ = 0x01;  /* U-flag = 1 (LSP Update allowed) */
-        
-        printf("  Including STATEFUL-PCE-CAPABILITY TLV\n");
+        *p++ = 0x05;
+
+        printf("  Including STATEFUL-PCE-CAPABILITY TLV (U+I)\n");
     } else {
         printf("  Stateful capability disabled (stateless mode)\n");
     }
-    
-    /* SRv6 Capability TLV (if kernel module is loaded) */
-    if (is_srv6_module_loaded()) {
-        struct srv6_local_info srv6_info;
-        if (read_local_srv6_info(&srv6_info) == 0) {
-            int tlv_len = build_srv6_capability_tlv(p, &srv6_info);
-            if (tlv_len > 0) {
-                p += tlv_len;
-                printf("  Including SRv6-CAPABILITY TLV (%d bytes)\n", tlv_len);
-            }
-        } else {
-            printf("  SRv6 module loaded but could not read info\n");
-        }
-    } else {
-        printf("  SRv6 kernel module not loaded, skipping SRv6 capability\n");
-    }
-    
-    /* OPENオブジェクトの長さを計算して設定 */
+
     uint16_t obj_len = p - obj_start;
     obj_hdr->length = htons(obj_len);
     
@@ -158,7 +137,7 @@ static int send_pcep_open(struct pcep_session *session)
     printf("Sending PCEP OPEN: keepalive=%d, dead=%d, session_id=%d, length=%d\n",
            session->keepalive_timer, session->dead_timer, session->session_id, msg_len);
     
-    /* デバッグ: 送信データをダンプ */
+    // Dump: Send Data
     printf("OPEN data: ");
     for (int i = 0; i < msg_len; i++) {
         printf("%02x ", buf[i]);
@@ -177,7 +156,7 @@ static int send_pcep_open(struct pcep_session *session)
     return 0;
 }
 
-/* PCEP Keepaliveメッセージ送信 */
+// Send PCEP Keepalive Message
 static int send_pcep_keepalive(struct pcep_session *session)
 {
     uint8_t buf[32];
@@ -200,7 +179,7 @@ static int send_pcep_keepalive(struct pcep_session *session)
     return 0;
 }
 
-/* PCEPメッセージ受信処理 */
+// Recv PCEP Message
 static int process_pcep_message(struct pcep_session *session, uint8_t *buf, int len)
 {
     struct pcep_common_header *hdr = (struct pcep_common_header *)buf;
@@ -218,14 +197,14 @@ static int process_pcep_message(struct pcep_session *session, uint8_t *buf, int 
     case PCEP_MSG_OPEN:
         printf("Received PCEP OPEN from PCE\n");
         
-        /* PCEのCapabilityを解析 */
+        // Analyze Capability
         if (len >= (int)(sizeof(struct pcep_common_header) + sizeof(struct pcep_object_header) + 4)) {
             uint8_t *obj_start = buf + sizeof(struct pcep_common_header);
             struct pcep_object_header *obj_hdr = (struct pcep_object_header *)obj_start;
             uint16_t obj_len = ntohs(obj_hdr->length);
             
-            /* TLVがあるかチェック (OPEN bodyは4bytes、それ以上あればTLV) */
-            if (obj_len > 8) {  /* object header(4) + body(4) = 8 */
+            
+            if (obj_len > 8) {  // object header(4) + body(4) = 8
                 uint8_t *tlv_start = obj_start + 8;
                 int tlv_remaining = obj_len - 8;
                 
@@ -235,7 +214,7 @@ static int process_pcep_message(struct pcep_session *session, uint8_t *buf, int 
                     
                     printf("Found TLV: Type=%d, Length=%d\n", tlv_type, tlv_len);
                     
-                    if (tlv_type == 16) {  /* STATEFUL-PCE-CAPABILITY */
+                    if (tlv_type == 16) {  // STATEFUL-PCE-CAPABILITY
                         session->pce_supports_stateful = 1;
                         printf("PCE supports STATEFUL-PCE-CAPABILITY\n");
                         
@@ -246,7 +225,7 @@ static int process_pcep_message(struct pcep_session *session, uint8_t *buf, int 
                         }
                     }
                     
-                    /* 次のTLVへ (TLV lengthは4-byteアライメント) */
+                    
                     int tlv_total = 4 + tlv_len;
                     if (tlv_total % 4) tlv_total += 4 - (tlv_total % 4);
                     tlv_start += tlv_total;
@@ -255,7 +234,7 @@ static int process_pcep_message(struct pcep_session *session, uint8_t *buf, int 
             }
         }
         
-        /* Keepalive送信 */
+        // Keepalive
         send_pcep_keepalive(session);
         session->state = PCEP_STATE_KEEPWAIT;
         break;
@@ -265,19 +244,23 @@ static int process_pcep_message(struct pcep_session *session, uint8_t *buf, int 
         session->last_activity = time(NULL);
         if (session->state == PCEP_STATE_KEEPWAIT) {
             session->state = PCEP_STATE_SESSION_UP;
-            printf("PCEP session UP\n");
-            path_manager_send_pcreq();
+            printf("PCEP session UP (waiting for PCE-initiated LSPs)\n");
         }
         break;
 
-    case PCEP_MSG_PCREP:
-        printf("Received PCEP Reply\n");
-        path_manager_handle_pcrep(buf, len);
+    case PCEP_MSG_PCINITIATE:
+        printf("Received PCEP PCInitiate (PCE-initiated LSP)\n");
+        path_manager_handle_pcinitiate(buf, len);
         break;
-        
+
+    case PCEP_MSG_PCUPD:
+        printf("Received PCEP PCUpdate\n");
+        path_manager_handle_pcupdate(buf, len);
+        break;
+
     case PCEP_MSG_PCERR:
         printf("Received PCEP ERROR\n");
-        /* エラーの詳細を表示 */
+        
         if (len >= (int)(sizeof(struct pcep_common_header) + sizeof(struct pcep_object_header))) {
             printf("ERROR: Check PCE logs for details\n");
         }
@@ -285,7 +268,7 @@ static int process_pcep_message(struct pcep_session *session, uint8_t *buf, int 
         
     case PCEP_MSG_CLOSE:
         printf("Received PCEP CLOSE from PCE\n");
-        /* CLOSEの理由を確認 */
+        
         if (len > (int)sizeof(struct pcep_common_header)) {
             printf("PCE requested connection close\n");
         }
@@ -299,7 +282,7 @@ static int process_pcep_message(struct pcep_session *session, uint8_t *buf, int 
     return 0;
 }
 
-/* Keepaliveスレッド */
+// Keepalive thread
 static void *keepalive_thread_func(void *arg)
 {
     struct pcep_session *session = (struct pcep_session *)arg;
@@ -320,7 +303,7 @@ static void *keepalive_thread_func(void *arg)
         if (session->state != PCEP_STATE_SESSION_UP)
             continue;
 
-        /* Send keepalive on interval */
+        // Send keepalive on interval
         if (elapsed >= keepalive_interval) {
             elapsed = 0;
             uint8_t kbuf[4];
@@ -334,7 +317,7 @@ static void *keepalive_thread_func(void *arg)
             pthread_mutex_unlock(&session->send_lock);
         }
 
-        /* Check dead timer */
+        
         if ((int)(time(NULL) - session->last_activity) >= dead_interval) {
             fprintf(stderr, "[keepalive] Dead timer expired, disconnecting\n");
             g_shutdown = 1;
@@ -346,11 +329,11 @@ static void *keepalive_thread_func(void *arg)
     return NULL;
 }
 
-/* 受信スレッド */
+// Recv thread
 static void *recv_thread_func(void *arg)
 {
     struct pcep_session *session = (struct pcep_session *)arg;
-    /* TCP reassembly buffer */
+    // TCP reassembly buffer 
     uint8_t rbuf[65536];
     int     rbuf_len = 0;
     fd_set  readfds;
@@ -371,9 +354,9 @@ static void *recv_thread_func(void *arg)
             perror("select");
             goto out;
         }
-        if (ret == 0) continue; /* timeout: check g_shutdown */
+        if (ret == 0) continue; 
 
-        /* Read available bytes into reassembly buffer */
+        
         int space = (int)sizeof(rbuf) - rbuf_len;
         if (space <= 0) {
             fprintf(stderr, "[recv] Reassembly buffer full, resetting\n");
@@ -389,7 +372,7 @@ static void *recv_thread_func(void *arg)
         session->last_activity = time(NULL);
         rbuf_len += ret;
 
-        /* Extract complete PCEP messages from buffer */
+        // Extract PCEP messages from buffer 
         while (rbuf_len >= (int)sizeof(struct pcep_common_header)) {
             struct pcep_common_header *hdr =
                 (struct pcep_common_header *)rbuf;
@@ -402,13 +385,13 @@ static void *recv_thread_func(void *arg)
                 rbuf_len = 0;
                 break;
             }
-            if (rbuf_len < (int)msg_len) break; /* wait for rest */
+            if (rbuf_len < (int)msg_len) break; // wait for rest
 
             printf("Received %u-byte PCEP message (type=%u)\n",
                    msg_len, hdr->message_type);
             process_pcep_message(session, rbuf, msg_len);
 
-            /* Shift remainder */
+
             int rem = rbuf_len - (int)msg_len;
             if (rem > 0)
                 memmove(rbuf, rbuf + msg_len, rem);
@@ -420,7 +403,7 @@ out:
     return NULL;
 }
 
-/* PCC初期化 */
+// Init PCC
 int pcc_init(struct pcc_config *config)
 {
     struct pcep_session *session;
@@ -431,12 +414,11 @@ int pcc_init(struct pcc_config *config)
         return -1;
     }
     
-    /* アドレスファミリを設定 */
+    //set af
     session->af_family = config->af_family;
     
-    /* PCEアドレス設定 */
+    // set pce addr
     if (config->af_family == AF_INET) {
-        /* IPv4 */
         session->pce_addr.pce_addr4.sin_family = AF_INET;
         session->pce_addr.pce_addr4.sin_port = htons(config->pce_port);
         if (inet_pton(AF_INET, config->pce_addr_str, 
@@ -446,7 +428,6 @@ int pcc_init(struct pcc_config *config)
             return -1;
         }
     } else {
-        /* IPv6 */
         session->pce_addr.pce_addr6.sin6_family = AF_INET6;
         session->pce_addr.pce_addr6.sin6_port = htons(config->pce_port);
         if (inet_pton(AF_INET6, config->pce_addr_str,
@@ -457,11 +438,10 @@ int pcc_init(struct pcc_config *config)
         }
     }
     
-    /* ローカルアドレス設定 */
+    // set local addr
     if (config->af_family == AF_INET) {
-        /* IPv4 */
         session->local_addr.local_addr4.sin_family = AF_INET;
-        session->local_addr.local_addr4.sin_port = 0; /* 自動割り当て */
+        session->local_addr.local_addr4.sin_port = 0; 
         if (inet_pton(AF_INET, config->local_addr_str,
                      &session->local_addr.local_addr4.sin_addr) != 1) {
             fprintf(stderr, "Invalid local IPv4 address\n");
@@ -469,9 +449,8 @@ int pcc_init(struct pcc_config *config)
             return -1;
         }
     } else {
-        /* IPv6 */
         session->local_addr.local_addr6.sin6_family = AF_INET6;
-        session->local_addr.local_addr6.sin6_port = 0; /* 自動割り当て */
+        session->local_addr.local_addr6.sin6_port = 0; 
         if (inet_pton(AF_INET6, config->local_addr_str,
                      &session->local_addr.local_addr6.sin6_addr) != 1) {
             fprintf(stderr, "Invalid local IPv6 address\n");
@@ -484,7 +463,7 @@ int pcc_init(struct pcc_config *config)
     session->dead_timer = config->dead_timer;
     session->session_id = (uint8_t)(getpid() & 0xFF);
     session->state = PCEP_STATE_IDLE;
-    session->stateful_mode = config->stateful;  /* -1=auto, 0=disabled, 1=enabled */
+    session->stateful_mode = config->stateful;  
     session->pce_supports_stateful = 0;
     
     pthread_mutex_init(&session->send_lock, NULL);
@@ -499,7 +478,7 @@ int pcc_init(struct pcc_config *config)
     return 0;
 }
 
-/* PCEに接続 */
+// Connect PCE
 int pcc_connect(void)
 {
     int ret;
@@ -509,12 +488,12 @@ int pcc_connect(void)
         return -1;
     }
     
-    /* TCP接続 */
+    // TCP establish
     ret = establish_tcp_connection(g_session);
     if (ret < 0)
         return -1;
     
-    /* 受信スレッド起動（OPEN送信前に起動してPCEからの応答を受信できるようにする） */
+    // start recv thread
     g_shutdown = 0;
     ret = pthread_create(&recv_thread, NULL, recv_thread_func, g_session);
     if (ret != 0) {
@@ -532,10 +511,9 @@ int pcc_connect(void)
         return -1;
     }
     
-    /* 少し待ってから受信スレッドが開始されるのを確認 */
-    usleep(100000); /* 100ms */
+    usleep(100000);
     
-    /* OPEN送信 */
+    // Send Open message
     ret = send_pcep_open(g_session);
     if (ret < 0) {
         close(g_session->sockfd);
@@ -547,7 +525,7 @@ int pcc_connect(void)
     return 0;
 }
 
-/* pcc_send_raw -- send arbitrary PCEP message (thread-safe) */
+
 int pcc_send_raw(const uint8_t *buf, int len)
 {
     if (!g_session || g_session->sockfd < 0) {
@@ -560,30 +538,8 @@ int pcc_send_raw(const uint8_t *buf, int len)
     return ret < 0 ? -1 : 0;
 }
 
-/* Join要求送信 (simple-pce: not used) */
-int pcc_send_join_request(uint16_t group_id, struct in6_addr *client_addr)
-{
-    (void)group_id; (void)client_addr;
-    fprintf(stderr, "[simple-pce] pcc_send_join_request: not supported\n");
-    return -1;
-}
 
-/* Leave要求送信 (simple-pce: not used) */
-int pcc_send_leave_request(uint16_t group_id, struct in6_addr *client_addr)
-{
-    (void)group_id; (void)client_addr;
-    fprintf(stderr, "[simple-pce] pcc_send_leave_request: not supported\n");
-    return -1;
-}
-
-/* UDPリスナー (simple-pce: no-op) */
-int pcc_start_udp_listener(void)
-{
-    printf("[simple-pce] UDP listener disabled\n");
-    return 0;
-}
-
-/* クリーンアップ */
+// clean up
 int pcc_cleanup(void)
 {
     if (!g_session)

@@ -8,9 +8,6 @@ BUILDDIR = build
 
 SOURCES = $(SRCDIR)/main.c \
           $(SRCDIR)/pcc/pcep_client.c \
-          $(SRCDIR)/pcc/pcep_messages.c \
-          $(SRCDIR)/pcc/srv6_capability.c \
-          $(SRCDIR)/kernel/sysfs_interface.c \
           $(SRCDIR)/kernel/netlink_route.c \
           $(SRCDIR)/srv6/path_manager.c
 

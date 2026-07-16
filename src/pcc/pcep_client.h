@@ -4,6 +4,4 @@
 
 #include "../types/common.h"
 
-int process_mcast_update(struct pcep_session *session, uint8_t *buf, int len);
-
 #endif

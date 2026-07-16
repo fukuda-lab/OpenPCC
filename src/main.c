@@ -6,8 +6,9 @@
 #include <signal.h>
 #include <arpa/inet.h>
 #include "../include/srv6_pcc.h"
+#include "srv6/path_manager.h"
 
-/* Global shutdown flag - shared with pcep_client.c */
+
 volatile sig_atomic_t g_shutdown = 0;
 
 void signal_handler(int signum)
@@ -27,12 +28,13 @@ void print_usage(const char *prog)
     printf("  -d <seconds>         Dead timer (default: 120)\n");
     printf("  -s                   Enable Stateful PCE capabilities (default: auto-detect)\n");
     printf("  -S                   Disable Stateful PCE capabilities\n");
+    printf("  -i <interface>       Output interface for installed local SIDs\n");
+    printf("  -b <bits>            uSID locator-block length in bits (default: 32)\n");
+    printf("  -n <bits>            uSID node-function length in bits (default: 16)\n");
     printf("  -h                   Show this help\n");
     printf("\nExamples:\n");
-    printf("  IPv6: %s -p fc00::1 -l fc00::2\n", prog);
+    printf("  IPv6: %s -p fc00::1 -l fc00::2 -i eth0\n", prog);
     printf("  IPv4: %s -p 192.168.1.1 -l 192.168.1.2\n", prog);
-    printf("  Stateful: %s -p fc00::1 -l fc00::2 -s\n", prog);
-    printf("  Stateless: %s -p fc00::1 -l fc00::2 -S\n", prog);
 }
 
 int main(int argc, char *argv[])
@@ -43,24 +45,27 @@ int main(int argc, char *argv[])
         .local_addr_str = "",
         .keepalive_timer = 30,
         .dead_timer = 120,
-        .stateful = -1,  /* -1: auto-detect, 0: disabled, 1: enabled */
+        .stateful = -1,  
         .config_file = NULL,
-        .af_family = AF_INET6,  /* デフォルトはIPv6 */
+        .af_family = AF_INET6,  
     };
     int opt, ret;
     struct in6_addr test_addr6;
     struct in_addr test_addr4;
-    
-    /* コマンドライン引数解析 */
-    while ((opt = getopt(argc, argv, "p:P:l:k:d:sSh")) != -1) {
+    const char *oif_name = NULL;
+    int lcblock_bits = 0;   
+    int lcnode_bits  = 0;   
+
+
+    while ((opt = getopt(argc, argv, "p:P:l:k:d:i:b:n:sSh")) != -1) {
         switch (opt) {
         case 'p':
             strncpy(config.pce_addr_str, optarg, sizeof(config.pce_addr_str) - 1);
-            /* IPv6として試行 */
+            // IPv6
             if (inet_pton(AF_INET6, config.pce_addr_str, &test_addr6) == 1) {
                 config.af_family = AF_INET6;
             }
-            /* IPv4として試行 */
+            // IPv4
             else if (inet_pton(AF_INET, config.pce_addr_str, &test_addr4) == 1) {
                 config.af_family = AF_INET;
             }
@@ -74,7 +79,7 @@ int main(int argc, char *argv[])
             break;
         case 'l':
             strncpy(config.local_addr_str, optarg, sizeof(config.local_addr_str) - 1);
-            /* アドレスファミリの整合性チェック */
+            
             if (config.af_family == AF_INET6) {
                 if (inet_pton(AF_INET6, config.local_addr_str, &test_addr6) != 1) {
                     fprintf(stderr, "Local address must be IPv6 (PCE is IPv6): %s\n", 
@@ -95,11 +100,20 @@ int main(int argc, char *argv[])
         case 'd':
             config.dead_timer = atoi(optarg);
             break;
+        case 'i':
+            oif_name = optarg;
+            break;
+        case 'b':
+            lcblock_bits = atoi(optarg);
+            break;
+        case 'n':
+            lcnode_bits = atoi(optarg);
+            break;
         case 's':
-            config.stateful = 1;  /* Stateful有効 */
+            config.stateful = 1;
             break;
         case 'S':
-            config.stateful = 0;  /* Stateful無効 */
+            config.stateful = 0;
             break;
         case 'h':
             print_usage(argv[0]);
@@ -116,7 +130,7 @@ int main(int argc, char *argv[])
         return 1;
     }
     
-    printf("SRv6 PCC for End.Replicate v%s\n", SRV6_PCC_VERSION);
+    printf("OpenPCC - SRv6 stateful PCC v%s\n", SRV6_PCC_VERSION);
     printf("Address Family: %s\n", config.af_family == AF_INET ? "IPv4" : "IPv6");
     printf("PCE: %s:%u\n", config.pce_addr_str, config.pce_port);
     printf("Local: %s\n", config.local_addr_str);
@@ -124,43 +138,36 @@ int main(int argc, char *argv[])
            config.stateful == -1 ? "auto-detect" :
            config.stateful == 1 ? "enabled" : "disabled");
     
-    /* シグナルハンドラ設定 */
+
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
     
-    /* PCC初期化 */
+
+    path_manager_init(oif_name, lcblock_bits, lcnode_bits);
+
+
     ret = pcc_init(&config);
     if (ret < 0) {
         fprintf(stderr, "Failed to initialize PCC\n");
         return 1;
     }
-    
-    /* PCEに接続 */
+
+
     ret = pcc_connect();
     if (ret < 0) {
         fprintf(stderr, "Failed to connect to PCE\n");
         pcc_cleanup();
         return 1;
     }
-    
-    printf("Connected to PCE, entering main loop\n");
-    
-    /* UDPリスナー起動（MCASTJoin/Leaveメッセージを受信） */
-    ret = pcc_start_udp_listener();
-    if (ret < 0) {
-        fprintf(stderr, "Failed to start UDP listener\n");
-        pcc_cleanup();
-        return 1;
-    }
-    
-    printf("UDP listener started, waiting for MCAST messages...\n");
-    
-    /* メインループ */
+
+    printf("Connected to PCE, waiting for PCE-initiated SRv6 LSPs...\n");
+
+
     while (!g_shutdown) {
         sleep(1);
     }
     
-    /* クリーンアップ */
+
     pcc_cleanup();
     
     printf("PCC shutdown complete\n");
